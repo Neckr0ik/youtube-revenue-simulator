@@ -14,8 +14,10 @@ import argparse
 import os
 import sys
 from dataclasses import replace
+from datetime import date, datetime
 
-from src.models import NICHE_CPMS, ChannelConfig, compare_niches, monetization_milestone, simulate
+from src.models import (NICHE_CPMS, ChannelConfig, compare_niches, monetization_milestone, simulate,
+                        ypp_rule_summary)
 
 MY_CHANNEL = ChannelConfig(
     name="Finance & Business",
@@ -49,6 +51,17 @@ def _ranged(kind, lo=None, hi=None, lo_open=False):
     return check
 
 
+def _year_month(value: str) -> date:
+    """argparse type: 'YYYY-MM' between 2000-01 and 2100-12, returned as the first day of that month."""
+    try:
+        d = datetime.strptime(value, "%Y-%m").date()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a valid month, use YYYY-MM (e.g. 2027-03)")
+    if not 2000 <= d.year <= 2100:
+        raise argparse.ArgumentTypeError(f"year must be between 2000 and 2100 (got {value})")
+    return d
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Simulate YouTube channel growth and revenue")
     p.add_argument("--niche", choices=sorted(NICHE_CPMS), help="content niche (sets the CPM)")
@@ -60,6 +73,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--retention", type=_ranged(float, 0, 1, lo_open=True),
                    help="share of each video watched on average, 0-1 (default 0.40)")
     p.add_argument("--months", type=_ranged(int, 1), help="simulation horizon in months (>= 1, default 36)")
+    p.add_argument("--start", type=_year_month, metavar="YYYY-MM",
+                   help="calendar month of simulation month 1; selects the YPP watch-hour rule "
+                        "(default 2026-12; the rule changes on 2027-02)")
     p.add_argument("--monetized-share", type=_ranged(float, 0, 1),
                    help="share of views that carry ads, 0-1 (default 1.0)")
     p.add_argument("--out", default="output")
@@ -72,7 +88,7 @@ def build_config(args) -> ChannelConfig:
     overrides = {k: v for k, v in {
         "niche": args.niche, "initial_subscribers": args.subs, "monthly_sub_growth_rate": args.growth,
         "videos_per_month": args.videos, "avg_video_length_min": args.length,
-        "avg_view_retention": args.retention, "months": args.months,
+        "avg_view_retention": args.retention, "months": args.months, "start_date": args.start,
         "monetized_view_share": args.monetized_share,
     }.items() if v is not None}
     if "niche" in overrides:
@@ -91,6 +107,8 @@ def main(argv=None) -> int:
     print(f"Starting subs : {cfg.initial_subscribers:,}  |  growth {cfg.monthly_sub_growth_rate:.0%}/month")
     print(f"Videos/month  : {cfg.videos_per_month}  |  {cfg.avg_video_length_min:g} min, "
           f"{cfg.avg_view_retention:.0%} watched on average")
+    print(f"Start month   : {cfg.start_date:%Y-%m}  |  YPP watch hours (12 mo): "
+          f"{ypp_rule_summary(cfg.start_date, cfg.months)}")
 
     print("\n[1/3] Simulating channel growth...")
     df = simulate(cfg)
@@ -128,7 +146,8 @@ def main(argv=None) -> int:
         plot_niche_comparison(comparison, cfg.months, args.out)
         plot_revenue_vs_views(df, cfg.name, args.out)
 
-    print(f"\nOutputs saved to {args.out}/")
+    if args.csv or not args.no_charts:
+        print(f"\nOutputs saved to {args.out}/")
     print("\nTIP: python main.py --help  lists the scenario flags; edit MY_CHANNEL for the rest.")
     return 0
 

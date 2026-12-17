@@ -9,15 +9,19 @@ Key formulas:
   Ad revenue           = (views / 1000) * RPM
   Watch time (hours)   = views * avg_video_length_min * avg_view_retention / 60
                          (average view duration = video length x share of it watched)
-  YPP eligibility      = >= 1,000 subscribers AND >= 4,000 public watch hours
-                         in the trailing 12 months (the Shorts-views path is not modelled)
+  YPP eligibility      = >= 1,000 subscribers AND >= N public watch hours in the trailing
+                         12 months, where N depends on the calendar month (see YPP_WATCH_HOUR_RULES:
+                         4,000 until 31 Jan 2027, 8,000 for new applicants from 1 Feb 2027;
+                         the Shorts-views path is not modelled)
 
 All CPMs and rates are illustrative assumptions, not YouTube data.
 """
 from __future__ import annotations
 
+import warnings
 from collections import deque
 from dataclasses import dataclass, replace
+from datetime import date
 
 import pandas as pd
 
@@ -37,8 +41,45 @@ DEFAULT_CPM = 8.0
 
 YOUTUBE_REVENUE_SHARE = 0.55          # creator keeps 55% of long-form ad revenue
 MONETIZATION_MIN_SUBS = 1_000
-MONETIZATION_MIN_WATCH_HOURS = 4_000  # trailing 12 months
 DEFAULT_VIEW_RETENTION = 0.40         # assumption: viewers watch 40% of a video on average
+DEFAULT_START_DATE = date(2026, 12, 1)  # month 1 of the simulation (calendar month the rules are read at)
+
+# Long-form watch hours (trailing 12 months) a NEW applicant needs for YPP ads, by the date the
+# rule takes effect. The rule in force for a month is the last entry whose date is <= that month.
+# Channels already in YPP are not affected, which matches the model (once monetized, always monetized).
+# To follow a YouTube policy change, append a (date, hours) row here and update README, CLAUDE.md
+# and tests/test_models.py in the same change. Last checked against YouTube Help: 2026-12-17.
+# Sources: https://support.google.com/youtube/answer/72851 and .../answer/12843009
+YPP_WATCH_HOUR_RULES: list[tuple[date, int]] = [
+    (date(1970, 1, 1), 4_000),
+    (date(2027, 2, 1), 8_000),
+]
+
+
+def ypp_min_watch_hours(on: date) -> int:
+    """Watch hours (trailing 12 months) a new applicant needs on date `on`: the last rule whose
+    effective date is <= `on`. The simulation always passes the 1st of a month."""
+    hours = YPP_WATCH_HOUR_RULES[0][1]
+    for effective, required in YPP_WATCH_HOUR_RULES:
+        if effective <= on:
+            hours = required
+    return hours
+
+
+def ypp_rule_summary(start: date, months: int) -> str:
+    """Watch-hour rule(s) in force during a run, e.g. '4,000 h, then 8,000 h from 2027-02'."""
+    end = add_months(start, months - 1)
+    parts = [f"{ypp_min_watch_hours(start):,} h"]
+    for effective, required in YPP_WATCH_HOUR_RULES:
+        if start < effective <= end:
+            parts.append(f"then {required:,} h from {effective:%Y-%m}")
+    return ", ".join(parts)
+
+
+def add_months(start: date, months: int) -> date:
+    """First day of the month `months` after `start`'s month."""
+    idx = start.year * 12 + (start.month - 1) + months
+    return date(idx // 12, idx % 12 + 1, 1)
 
 
 @dataclass
@@ -53,6 +94,7 @@ class ChannelConfig:
     views_per_sub_ratio: float = 0.18     # avg share of subs who watch each video
     organic_view_multiplier: float = 1.3  # search/suggested views on top of sub views
     months: int = 36
+    start_date: date = DEFAULT_START_DATE  # calendar month of simulation month 1 (selects the YPP rule)
     monetized_view_share: float = 1.0     # share of views that carry ads (1.0 = optimistic)
     # Sponsorships (assumption): from sponsorship_start_month, and only once the channel is in
     # YPP, it books a flat fee per deal; deals per month = videos_per_month // 4, but at least 1.
@@ -65,6 +107,12 @@ class ChannelConfig:
     memberships_min_subs: int = 30_000
     membership_price_usd: float = 4.99
     membership_rate: float = 0.005        # share of subs who join memberships
+
+    def __post_init__(self):
+        # An unknown niche still works (DEFAULT_CPM) but is almost always a typo: say so.
+        if self.niche not in NICHE_CPMS:
+            warnings.warn(f"unknown niche {self.niche!r}: using DEFAULT_CPM ${DEFAULT_CPM:.2f}; "
+                          f"known niches: {', '.join(sorted(NICHE_CPMS))}", UserWarning, stacklevel=3)
 
     @property
     def cpm(self) -> float:
@@ -99,9 +147,12 @@ def simulate(cfg: ChannelConfig) -> pd.DataFrame:
         last_12_watch_hours.append(watch_hours_month)
         rolling_watch_hours = sum(last_12_watch_hours)
 
+        month_date = add_months(cfg.start_date, m - 1)
+        required_hours = ypp_min_watch_hours(month_date)
+
         # Once accepted into YPP the channel stays monetized (no demonetization modelled).
         if (not monetized and int(subs) >= MONETIZATION_MIN_SUBS
-                and rolling_watch_hours >= MONETIZATION_MIN_WATCH_HOURS):
+                and rolling_watch_hours >= required_hours):
             monetized = True
 
         ad_rev = (monthly_views / 1000) * cfg.rpm if monetized else 0.0
@@ -110,8 +161,8 @@ def simulate(cfg: ChannelConfig) -> pd.DataFrame:
         if cfg.sponsorship_start_month and m >= cfg.sponsorship_start_month and monetized:
             sponsor_rev = cfg.sponsorship_fee_usd * sponsorship_deals(cfg.videos_per_month)
 
-        member_rev = 0.0
-        if (cfg.memberships_start_month and m >= cfg.memberships_start_month
+        member_rev = 0.0   # memberships are a YPP feature: like ads and sponsorships, only once monetized
+        if (cfg.memberships_start_month and m >= cfg.memberships_start_month and monetized
                 and int(subs) >= cfg.memberships_min_subs):
             member_rev = int(subs) * cfg.membership_rate * cfg.membership_price_usd
 
@@ -120,10 +171,12 @@ def simulate(cfg: ChannelConfig) -> pd.DataFrame:
 
         rows.append({
             "month":                m,
+            "date":                 month_date.strftime("%Y-%m"),
             "subscribers":          int(subs),
             "monthly_views":        monthly_views,
             "watch_hours_month":    round(watch_hours_month, 1),
             "watch_hours_12m":      round(rolling_watch_hours, 1),
+            "ypp_required_hours":   required_hours,
             "watch_hours_total":    round(cumulative_watch_hours, 1),
             "ad_revenue":           round(ad_rev, 2),
             "sponsorship_revenue":  round(sponsor_rev, 2),
